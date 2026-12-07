@@ -32,7 +32,7 @@
         <springdoc.version>2.8.17</springdoc.version>
         <mockk.version>1.14.7</mockk.version>
         <kotest.version>5.9.1</kotest.version>
-        <logstash-encoder.version>8.1</logstash-encoder.version>
+        <logstash-encoder.version>9.0</logstash-encoder.version>
         <jacoco.version>0.8.13</jacoco.version>
         <!-- Minimum line coverage enforced by `mvn verify` -->
         <jacoco.minimum.coverage>0.85</jacoco.minimum.coverage>

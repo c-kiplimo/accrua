@@ -1,658 +1,266 @@
 # Accrua
 
-**Production-Grade Usage-Based Billing & Metering Infrastructure**
+**Event-driven usage metering, entitlement and billing engine** — the kind of system behind
+usage-based pricing at Stripe Billing, Metronome, Orb or Lago, built as a production-grade
+reactive Kotlin service.
 
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Kotlin](https://img.shields.io/badge/Kotlin-1.9.21-purple.svg)](https://kotlinlang.org/)
-[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2.0-brightgreen.svg)](https://spring.io/projects/spring-boot)
+[![CI](https://github.com/c-kiplimo/accrua/actions/workflows/ci.yml/badge.svg)](https://github.com/c-kiplimo/accrua/actions/workflows/ci.yml)
+![Kotlin](https://img.shields.io/badge/Kotlin-2.2-7F52FF?logo=kotlin&logoColor=white)
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.5%20WebFlux-6DB33F?logo=springboot&logoColor=white)
+![Java](https://img.shields.io/badge/Java-21-ED8B00?logo=openjdk&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Kafka](https://img.shields.io/badge/Kafka-KRaft-231F20?logo=apachekafka&logoColor=white)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-A modern, event-driven metering and billing infrastructure for consumption-based pricing. Built with Kotlin, Spring Boot WebFlux, and reactive programming principles to demonstrate senior-level backend engineering practices.
+Providers grant **allocations** (balances of metered units) to **sponsors**; the sponsors'
+**end users** consume them by sending **usage events**. Accrua debits every event in real time,
+enforces consumption **rules**, lets unused balance **decay or expire** (breakage), detects
+**anomalies** asynchronously, and turns usage into **invoices** with tiered/volume/package pricing —
+all on top of an append-only ledger that always reconciles to the stored balance.
 
----
-
-## Table of Contents
-
-- [Overview](#overview)
-- [Problem Statement](#problem-statement)
-- [Key Features](#key-features)
-- [Architecture](#architecture)
-- [Technology Stack](#technology-stack)
-- [Getting Started](#getting-started)
-- [API Documentation](#api-documentation)
-- [Configuration](#configuration)
-- [Development](#development)
-- [Testing](#testing)
-- [Deployment](#deployment)
-- [Monitoring](#monitoring)
-- [Contributing](#contributing)
-- [License](#license)
+> Design rationale, trade-offs and failure-mode analysis: **[SOLUTION_DESIGN.md](SOLUTION_DESIGN.md)**
 
 ---
 
-## Overview
+## Highlights
 
-Accrua replaces traditional fixed-cycle allocation models with continuous, event-driven metering. Instead of granting a fixed amount per period, it tracks actual consumption in real-time, enforces dynamic rules, and settles based on verified usage.
-
-### Real-World Analogues
-
-This project solves the same category of problems as:
-- **Stripe Billing** - Usage-based billing for SaaS
-- **Metronome** (acquired by Stripe, Jan 2026) - Real-time metering
-- **Orb** (acquired by Adyen, July 2026) - Consumption billing
-- **Lago** - Open-source billing platform
-- **m3ter** - Usage metering infrastructure
-
-### Target Use Cases
-
-- **API Companies**: Bill based on API calls, requests/sec, data transfer
-- **Cloud Platforms**: Compute hours, storage GB, bandwidth
-- **AI/LLM Platforms**: Token usage, model invocations
-- **Telecommunications**: Data bundles, call minutes, SMS
-- **IoT Platforms**: Device data consumption, message throughput
-
----
-
-## Problem Statement
-
-### Traditional Fixed-Cycle Model
-
-Most billing systems use a flat allocation model:
-
-```
-┌──────────────────────────────────────┐
-│  Monthly: 10,000 units allocated     │
-├──────────────────────────────────────┤
-│  Day 1-15: User consumes 9,500 units │
-│  Day 16: BLOCKED (under-provisioning)│
-│  Day 17-30: Manual top-up required   │
-└──────────────────────────────────────┘
-```
-
-### Failure Modes
-
-1. **Under-Provisioning**: Heavy users hit limits mid-cycle → service disruption
-2. **Over-Provisioning**: Light users waste allocated resources → revenue leakage
-3. **Billing Opacity**: No granular visibility into consumption patterns
-4. **Manual Intervention**: Ad-hoc top-ups require manual processes
-5. **Revenue Leakage**: Breakage revenue not properly tracked
-
-### Accrua's Solution
-
-- **Event-driven metering**: Usage tracked as discrete events in real-time
-- **Dynamic balance updates**: Recalculated on every consumption event
-- **Time-based decay**: Unused allocations expire per policy
-- **Automated settlement**: Invoice generation based on actual consumption
-- **Multi-dimensional analytics**: Pattern detection and forecasting
-
----
-
-## Key Features
-
-### Core Capabilities
-
-✅ **Event-Driven Metering Pipeline**
-- Exactly-once event processing (idempotent)
-- Kafka-based event streaming
-- Sub-100ms P99 latency
-
-✅ **Time-Decaying Resource Management**
-- Configurable decay policies (linear, exponential, fixed expiration)
-- Scheduled hourly processing
-- Breakage revenue tracking
-
-✅ **Dynamic Rules Engine**
-- Real-time consumption limits
-- Multi-dimensional policies (daily, monthly, ratio-based)
-- Priority-based rule evaluation
-
-✅ **Multi-Tenant Ledger**
-- Role-based views (Provider, Sponsor, End User)
-- Complete audit trail
-- Event sourcing pattern
-
-✅ **Invoice-Based Settlement**
-- Configurable billing cycles
-- Tiered/volume/package pricing models
-- Automated invoice generation
-
-✅ **Anomaly Detection**
-- Statistical analysis (Z-score)
-- Consumption spike detection
-- Real-time alerting
-
-✅ **Production-Grade**
-- Reactive programming (non-blocking I/O)
-- Horizontal scalability
-- Comprehensive observability
-- Circuit breakers and retry logic
-
----
+| | |
+|---|---|
+| **Exactly-once ingestion** | `(tenant, idempotency_key)` unique constraint is the source of truth; Redis is a fail-open fast path. Reusing a key with a different payload is detected and rejected. |
+| **No overdraft under concurrency** | Each event is processed in one transaction holding a row lock on its allocation; balance invariants are also `CHECK` constraints. Proven by a test firing 120 parallel requests at a 50-unit balance. |
+| **Append-only, self-auditing ledger** | Every balance movement is a ledger entry with a running `balance_after`; a database trigger rejects `UPDATE`/`DELETE`; a reconciliation endpoint replays the ledger against the stored balance. |
+| **Transactional outbox → Kafka** | State change and the event announcing it commit atomically; a relay publishes with `FOR UPDATE SKIP LOCKED` (multi-instance safe), consumers retry with back-off and park poison messages on a DLT. |
+| **Dynamic rules engine** | Per-event, priority-ordered policies (max event, daily/monthly per-user caps, allocation daily cap, fair-share ratio) with `REJECT` or `FLAG` actions and lazily memoised aggregates. |
+| **Breakage: decay & expiry** | Linear or exponential "use it or lose it" decay and hard expiry, run by a horizontally-safe batch job (keyset pagination + `SKIP LOCKED`). |
+| **Billing** | Flat, graduated-tiered, volume and package pricing; SUM/COUNT/MAX/AVERAGE/LATEST aggregation; one invoice per sponsor/period/currency, idempotent generation, DRAFT→ISSUED→PAID/OVERDUE/VOID lifecycle. |
+| **Anomaly detection** | Z-score of daily usage against zero-filled history plus a large-event ratio test, computed off the hot path by a Kafka consumer, deduplicated per day. |
+| **Multi-tenant & secure** | Tenant always derived from the verified JWT, never from the request; scope-based authorization; per-tenant Redis rate limiting. |
+| **Operable** | Micrometer/Prometheus metrics, alert rules and a Grafana dashboard, RFC 9457 problem responses with stable error codes, request-id propagation, liveness/readiness probes, structured JSON logs. |
+| **Tested for real** | Unit tests for the domain plus integration tests against real PostgreSQL, Redis and Kafka (Testcontainers), with a JaCoCo coverage gate in CI. |
 
 ## Architecture
 
-### High-Level System Design
+```mermaid
+flowchart LR
+    client([API clients<br/>JWT bearer]) --> api
 
-```
-┌─────────────────────────────────────────────────────┐
-│                  API Gateway Layer                  │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐         │
-│  │ Rate     │  │ AuthN/   │  │ Tenant   │         │
-│  │ Limiter  │  │ AuthZ    │  │ Filter   │         │
-│  └──────────┘  └──────────┘  └──────────┘         │
-└────────────┬────────────────────────────────────────┘
-             │
-             ▼
-┌─────────────────────────────────────────────────────┐
-│          Application Layer (Spring WebFlux)         │
-├───────────┬───────────┬───────────┬────────────────┤
-│ Metering  │ Billing   │ Ledger    │ Analytics      │
-│ Service   │ Service   │ Service   │ Service        │
-└─────┬─────┴─────┬─────┴─────┬─────┴────┬───────────┘
-      │           │           │          │
-      ▼           ▼           ▼          ▼
-┌─────────────────────────────────────────────────────┐
-│            Event Processing Layer (Kafka)           │
-│  ┌──────────────────────────────────────────────┐  │
-│  │  usage-events → balance-calc → snapshots     │  │
-│  │  decay-events → time-decay → ledger          │  │
-│  │  anomaly-events → detector → alerts          │  │
-│  └──────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────┘
-      │           │           │          │
-      ▼           ▼           ▼          ▼
-┌─────────────────────────────────────────────────────┐
-│              Data Layer (R2DBC)                     │
-├───────────┬───────────┬───────────┬────────────────┤
-│PostgreSQL │ Redis     │TimescaleDB│ ClickHouse     │
-│(Ledger)   │(Cache)    │(Metrics)  │(Analytics)     │
-└───────────┴───────────┴───────────┴────────────────┘
+    subgraph accrua [Accrua service · Spring WebFlux + Kotlin coroutines]
+        api[REST API<br/>auth · validation · rate limit]
+        ingest[Ingestion<br/>rules engine · debit]
+        alloc[Allocations<br/>& ledger]
+        billing[Billing<br/>pricing · invoices]
+        jobs[Schedulers<br/>decay · expiry · overdue · invoicing]
+        relay[Outbox relay]
+        consumer[Anomaly detector<br/>Kafka consumer]
+        api --> ingest & alloc & billing
+    end
+
+    ingest & alloc & billing & jobs -->|one transaction| pg[(PostgreSQL<br/>state · ledger · outbox)]
+    ingest -. idempotency cache .-> redis[(Redis)]
+    api -. rate limit .-> redis
+    relay -->|poll SKIP LOCKED| pg
+    relay -->|publish| kafka[[Kafka]]
+    kafka --> consumer
+    consumer --> pg
+    kafka --> downstream([Downstream consumers<br/>CRM · data warehouse · alerting])
 ```
 
-### Architectural Patterns
+**Write path of one usage event** (single PostgreSQL transaction):
 
-- **Event Sourcing**: All state changes captured as immutable events
-- **CQRS**: Separate read/write models for optimal performance
-- **Domain-Driven Design**: Clear bounded contexts with ubiquitous language
-- **Reactive Programming**: Non-blocking I/O throughout the stack
-- **Multi-Tenancy**: Row-level security with tenant isolation
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as Accrua
+    participant R as Redis
+    participant P as PostgreSQL
+    C->>A: POST /api/v1/events (idempotency_key)
+    A->>R: GET idem key (fast path, fail-open)
+    alt seen before
+        A-->>C: 200 DUPLICATE (original event id)
+    end
+    A->>P: BEGIN · SELECT allocation FOR UPDATE
+    A->>P: lookup idempotency key · validate meter/status/expiry
+    A->>P: evaluate rules (memoised aggregates)
+    A->>P: INSERT event ON CONFLICT DO NOTHING
+    A->>P: UPDATE allocation (version check) · INSERT ledger entry · INSERT outbox
+    A->>P: COMMIT
+    A->>R: SET idem key (TTL)
+    A-->>C: 201 ACCEPTED (remaining balance, warnings)
+```
 
-For detailed architecture, see [SOLUTION_ARCHITECTURE.md](SOLUTION_ARCHITECTURE.md)
+## Quick start
 
----
-
-## Technology Stack
-
-### Core Framework
-- **Language**: Kotlin 1.9.21
-- **Framework**: Spring Boot 3.2.0
-- **Reactive**: Spring WebFlux + Kotlin Coroutines
-
-### Data Layer
-- **Primary Database**: PostgreSQL 16 (ACID guarantees)
-- **Database Access**: R2DBC (Reactive Relational Database Connectivity)
-- **Cache**: Redis 7 (distributed locks, rate limiting, idempotency)
-- **Time Series**: TimescaleDB (optional, for metrics)
-- **Analytics**: ClickHouse (optional, for OLAP queries)
-
-### Event Streaming
-- **Message Broker**: Apache Kafka 3.6
-- **Consumer**: Reactor Kafka (reactive consumer)
-- **Patterns**: Exactly-once semantics, event sourcing
-
-### Resilience
-- **Circuit Breaker**: Resilience4j
-- **Retry**: Exponential backoff with jitter
-- **Rate Limiting**: Redis-based sliding window
-
-### Observability
-- **Metrics**: Micrometer + Prometheus
-- **Tracing**: OpenTelemetry + Jaeger
-- **Logging**: Logback + Logstash (structured JSON)
-
-### Security
-- **Authentication**: OAuth2 + JWT
-- **Authorization**: Role-based access control (RBAC)
-- **Encryption**: TLS 1.3, field-level encryption
-
-### Testing
-- **Unit**: JUnit 5, Kotest, MockK
-- **Integration**: Testcontainers (Postgres, Kafka, Redis)
-- **Contract**: Spring Cloud Contract
-
----
-
-## Getting Started
-
-### Prerequisites
-
-- Java 21 or higher
-- Maven 3.8+
-- Docker & Docker Compose
-- PostgreSQL 16 (or use Docker)
-- Apache Kafka 3.6 (or use Docker)
-- Redis 7 (or use Docker)
-
-### Quick Start with Docker Compose
-
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/yourusername/accrua.git
-   cd accrua
-   ```
-
-2. **Start infrastructure services**
-   ```bash
-   docker-compose up -d postgres kafka redis
-   ```
-
-3. **Build the application**
-   ```bash
-   mvn clean package -DskipTests
-   ```
-
-4. **Run the application**
-   ```bash
-   java -jar target/accrua-metering-1.0.0-SNAPSHOT.jar
-   ```
-
-5. **Verify health**
-   ```bash
-   curl http://localhost:8080/actuator/health
-   ```
-
-### Manual Setup
-
-#### 1. Database Setup
+Requirements: Docker. (For running tests locally: JDK 21; Maven is provided by `./mvnw`.)
 
 ```bash
-# Create database
-createdb accrua
-
-# Run migrations
-mvn flyway:migrate
+docker compose up -d --build            # Accrua + PostgreSQL + Redis + Kafka
+docker compose --profile monitoring up -d   # optional: + Prometheus (:9090) + Grafana (:3000)
 ```
 
-#### 2. Kafka Setup
+Open **http://localhost:8080/swagger-ui.html** for the interactive API docs.
+
+The `local` profile used by docker compose exposes a development token endpoint
+(disabled in every other profile):
 
 ```bash
-# Create topics
-kafka-topics.sh --create \
-  --bootstrap-server localhost:9092 \
-  --topic usage-events \
-  --partitions 24 \
-  --replication-factor 3
-
-kafka-topics.sh --create \
-  --bootstrap-server localhost:9092 \
-  --topic balance-snapshots \
-  --partitions 24 \
-  --replication-factor 3
+TOKEN=$(curl -s -X POST localhost:8080/dev/token -H 'Content-Type: application/json' \
+  -d '{"tenant_id":"demo","scopes":["admin","ops"]}' | jq -r .access_token)
+AUTH="Authorization: Bearer $TOKEN"
 ```
 
-#### 3. Redis Setup
+### Walkthrough
 
 ```bash
-redis-server --appendonly yes
+# 1. A meter: LLM tokens with graduated pricing
+METER=$(curl -s localhost:8080/api/v1/meters -H "$AUTH" -H 'Content-Type: application/json' -d '{
+  "code": "llm_tokens", "name": "LLM tokens", "unit": "tokens", "aggregation": "SUM", "currency": "USD",
+  "pricing": {"type": "tiered", "tiers": [
+     {"up_to": 1000000, "unit_price": 0.000002},
+     {"up_to": null,    "unit_price": 0.000001}]}}' | jq -r .id)
+
+# 2. An allocation: 5M tokens for sponsor "acme", 1%/day linear decay
+ALLOC=$(curl -s localhost:8080/api/v1/allocations -H "$AUTH" -H 'Content-Type: application/json' -d "{
+  \"sponsor_id\": \"acme\", \"provider_id\": \"openmodels\", \"meter_id\": \"$METER\",
+  \"total_amount\": 5000000, \"decay\": {\"type\": \"LINEAR\", \"rate_per_day\": 0.01}}" | jq -r .id)
+
+# 3. A rule: no end user may burn more than 200k tokens a day
+curl -s localhost:8080/api/v1/rules -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"name": "daily user cap", "type": "END_USER_DAILY_LIMIT", "threshold": 200000}'
+
+# 4. Usage — send it twice: the retry is recognised as a duplicate
+for i in 1 2; do
+curl -s localhost:8080/api/v1/events -H "$AUTH" -H 'Content-Type: application/json' -d "{
+  \"allocation_id\": \"$ALLOC\", \"meter_id\": \"$METER\", \"end_user_id\": \"alice\",
+  \"event_type\": \"chat_completion\", \"amount\": 1532, \"idempotency_key\": \"req-7f3a\"}" | jq
+done
+
+# 5. Balance, ledger and reconciliation
+curl -s localhost:8080/api/v1/allocations/$ALLOC -H "$AUTH" | jq '{status, remaining_amount, utilization}'
+curl -s localhost:8080/api/v1/allocations/$ALLOC/ledger -H "$AUTH" | jq
+curl -s localhost:8080/api/v1/allocations/$ALLOC/reconciliation -H "$AUTH" | jq
+
+# 6. Role views and billing
+curl -s localhost:8080/api/v1/views/sponsors/acme -H "$AUTH" | jq
+curl -s localhost:8080/api/v1/invoices/generate -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"sponsor_id\": \"acme\", \"period_start\": \"$(date -u -d '-1 day' +%FT%TZ)\", \"period_end\": \"$(date -u +%FT%TZ)\"}" | jq
 ```
 
-#### 4. Run Application
+## API
 
-```bash
-mvn spring-boot:run
-```
+All endpoints are under `/api/v1`, use `snake_case` JSON and return errors as
+`application/problem+json` with a stable `code`.
 
----
+| Area | Endpoints | Scope |
+|---|---|---|
+| Ingestion | `POST /events` · `POST /events/batch` (≤1000, per-event outcome) | `events:write` |
+| Meters | `POST /meters` · `GET /meters[/{id}]` · `PUT /meters/{id}/pricing` · `POST /meters/{id}/deactivate` · `POST /meters/{id}/quote` | `admin` (GET: `usage:read`) |
+| Allocations | `POST /allocations` · `GET /allocations[/{id}]` · `POST /allocations/{id}/suspend\|reactivate\|cancel\|adjustments` | `admin` (GET: `usage:read`) |
+| Ledger | `GET /allocations/{id}/ledger` (keyset paging) · `/statement` · `/reconciliation` | `usage:read` |
+| Usage | `GET /allocations/{id}/usage` · `GET /allocations/{id}/usage/summary` | `usage:read` |
+| Rules | `POST /rules` · `GET /rules[/{id}]` · `DELETE /rules/{id}` | `admin` |
+| Billing | `POST /invoices/generate` · `GET /invoices[/{id}]` · `POST /invoices/{id}/issue\|pay\|void` | `admin` (GET: `usage:read`) |
+| Views | `GET /views/providers/{id}` · `/views/sponsors/{id}` · `/views/end-users/{id}` | `usage:read` |
+| Anomalies | `GET /anomalies` | `usage:read` |
+| Operations | `POST /operations/decay-runs` · `POST /operations/overdue-runs` | `ops` |
 
-## API Documentation
+Ingestion responses: **201** accepted (debited) · **200** duplicate (nothing debited) ·
+**422** rejected with a `reason` such as `insufficient_balance`, `rule_violation`,
+`allocation_not_active`, `allocation_expired`, `meter_mismatch`, `idempotency_key_reused`,
+`event_too_old` · **429** tenant rate limit.
 
-### Event Ingestion
+## Domain at a glance
 
-**POST** `/api/v1/events`
+| Concept | What it models |
+|---|---|
+| **Meter** | What is measured (`unit`), how a period's events reduce to one quantity (`SUM`, `COUNT`, `MAX`, `AVERAGE`, `LATEST`), and the **pricing model**: `flat`, `tiered` (graduated), `volume` (all units at the reached tier), `package` (blocks). |
+| **Allocation** | Units granted by a provider to a sponsor. `remaining = total − used − forfeited`. Lifecycle `ACTIVE ⇄ SUSPENDED`, `ACTIVE → DEPLETED → (top-up) → ACTIVE`, terminal `EXPIRED`/`CANCELLED`. Optional `LINEAR` / `EXPONENTIAL` decay and `expires_at`. |
+| **Usage event** | Immutable fact; `occurred_at` (when it happened) is separate from `received_at`, so late events land in the right billing period and rule window. |
+| **Ledger entry** | `ALLOCATION`, `USAGE`, `DECAY`, `EXPIRATION`, `CANCELLATION`, `ADJUSTMENT` with signed amount and `balance_after`. |
+| **Rule** | `MAX_EVENT_AMOUNT`, `END_USER_DAILY_LIMIT`, `END_USER_MONTHLY_LIMIT`, `ALLOCATION_DAILY_LIMIT`, `END_USER_SHARE_LIMIT`; action `REJECT` or `FLAG`; optional allocation/meter scope; priority order. |
+| **Invoice** | One per sponsor × period × currency; line items carry the full pricing breakdown. |
+| **Anomaly** | `DAILY_USAGE_SPIKE` or `LARGE_EVENT`, severity `MEDIUM`/`HIGH`, one per user/type/day. |
 
-Ingest a single usage event.
-
-```json
-{
-  "allocation_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-  "end_user_id": "user-123",
-  "amount": 100.50,
-  "occurred_at": "2026-10-12T10:30:00Z",
-  "metadata": {
-    "request_id": "req-xyz",
-    "resource_type": "api_call"
-  }
-}
-```
-
-**Response** `200 OK`
-```json
-{
-  "event_id": "e1f2g3h4-...",
-  "status": "accepted",
-  "timestamp": "2026-10-12T10:30:00.123Z"
-}
-```
-
-### Balance Query
-
-**GET** `/api/v1/allocations/{allocation_id}/balance`
-
-Get current balance for an allocation.
-
-**Response** `200 OK`
-```json
-{
-  "allocation_id": "a1b2c3d4-...",
-  "total_amount": 10000.00,
-  "used_amount": 3500.00,
-  "remaining_amount": 6500.00,
-  "utilization_rate": 0.35,
-  "status": "active",
-  "expires_at": "2026-11-12T00:00:00Z"
-}
-```
-
-### Usage History
-
-**GET** `/api/v1/allocations/{allocation_id}/usage?from=2026-10-01&to=2026-10-12&limit=100`
-
-Get usage history for an allocation.
-
-For complete API documentation, see `/docs/api.md` or visit `http://localhost:8080/swagger-ui.html` when running.
-
----
-
-## Configuration
-
-### Application Properties
-
-Key configuration in `application.yml`:
-
-```yaml
-# Database
-spring.r2dbc.url: r2dbc:postgresql://localhost:5432/accrua
-
-# Kafka
-spring.kafka.bootstrap-servers: localhost:9092
-spring.kafka.producer.acks: all  # Exactly-once semantics
-
-# Redis
-spring.data.redis.host: localhost
-
-# Accrua specific
-accrua:
-  idempotency.ttl: 7d
-  decay.scheduler.cron: "0 0 * * * *"  # Hourly
-  billing.invoice.default-due-days: 30
-```
-
-### Environment Variables
-
-```bash
-# Database
-export R2DBC_URL=r2dbc:postgresql://localhost:5432/accrua
-export DB_USERNAME=accrua
-export DB_PASSWORD=secret
-
-# Kafka
-export KAFKA_BOOTSTRAP_SERVERS=localhost:9092
-
-# Redis
-export REDIS_HOST=localhost
-export REDIS_PORT=6379
-
-# Security
-export JWT_ISSUER_URI=http://keycloak:8080/realms/accrua
-```
-
----
-
-## Development
-
-### Project Structure
-
-```
-accrua/
-├── src/main/kotlin/com/accrua/
-│   ├── domain/
-│   │   ├── model/           # Domain entities
-│   │   └── service/         # Domain services
-│   ├── application/
-│   │   ├── service/         # Application services
-│   │   └── dto/             # Data transfer objects
-│   ├── infrastructure/
-│   │   ├── repository/      # Data access
-│   │   ├── kafka/           # Event streaming
-│   │   └── redis/           # Caching
-│   ├── api/
-│   │   ├── controller/      # REST controllers
-│   │   └── config/          # API configuration
-│   └── config/              # Application configuration
-├── src/main/resources/
-│   ├── application.yml      # Main config
-│   └── db/migration/        # Flyway migrations
-└── src/test/kotlin/         # Tests
-```
-
-### Code Style
-
-- Follow [Kotlin Coding Conventions](https://kotlinlang.org/docs/coding-conventions.html)
-- Use `ktlint` for formatting: `mvn ktlint:format`
-- Run static analysis: `mvn detekt:check`
-
-### Local Development
-
-```bash
-# Run with dev profile
-mvn spring-boot:run -Dspring-boot.run.profiles=dev
-
-# Hot reload enabled with devtools
-# Changes to code will auto-restart the application
-```
-
----
+Kafka topics (envelope: `event_id`, `event_type`, `tenant_id`, `occurred_at`, `data`):
+`accrua.usage.recorded`, `accrua.allocation.changed`, `accrua.invoice.changed`,
+`accrua.anomaly.detected`, each with a `.DLT` dead-letter topic.
 
 ## Testing
 
-### Run All Tests
-
 ```bash
-mvn test
+./mvnw test      # unit tests only (no Docker needed)
+./mvnw verify    # unit + integration tests (Docker) + merged JaCoCo report & coverage gate
 ```
 
-### Unit Tests
+Integration tests boot the whole application against real **PostgreSQL 16, Redis 7 and Kafka**
+containers and call it over HTTP with real signed JWTs. Every test uses a fresh random tenant,
+which doubles as a tenant-isolation check. Notable scenarios:
 
-```kotlin
-@SpringBootTest
-class AllocationServiceTest {
-    @Test
-    fun `should create allocation`() = runTest {
-        val allocation = Allocation.create(
-            tenantId = "tenant-1",
-            sponsorId = "sponsor-1",
-            providerId = "provider-1",
-            meterId = UUID.randomUUID(),
-            totalAmount = BigDecimal("10000")
-        )
+- 120 parallel debits against a 50-unit allocation → exactly 50 accepted, balance 0, ledger reconciled
+- 40 parallel retries of one idempotency key → exactly 1 accepted, 39 duplicates
+- ingestion → outbox → Kafka → consumer → anomaly persisted, end to end
+- decay and expiry jobs, invoice generation across currencies and pricing models, invoice lifecycle
+- database-level enforcement: the ledger trigger rejects `UPDATE`
+- authorization matrix: missing/expired/tenant-less tokens, scope separation, cross-tenant access
 
-        assertThat(allocation.status).isEqualTo(AllocationStatus.ACTIVE)
-        assertThat(allocation.remainingAmount).isEqualTo(BigDecimal("10000"))
-    }
-}
+The coverage report is written to `target/site/jacoco/index.html`; CI publishes it as an artifact.
+
+## Configuration
+
+Everything is configured through `application.yml` / environment variables. The most relevant:
+
+| Variable / property | Default | Purpose |
+|---|---|---|
+| `R2DBC_URL`, `JDBC_URL`, `DB_USERNAME`, `DB_PASSWORD` | localhost | PostgreSQL (R2DBC at runtime, JDBC for Flyway) |
+| `REDIS_HOST`, `REDIS_PORT` | localhost:6379 | Idempotency cache and rate limiter (both fail open) |
+| `KAFKA_BOOTSTRAP_SERVERS`, `ACCRUA_KAFKA_ENABLED` | localhost:9092, `true` | Outbox relay and anomaly consumer |
+| `JWT_ISSUER_URI` / `JWT_JWK_SET_URI` | – | Production token validation via your IdP |
+| `ACCRUA_JWT_SECRET` | – | HS256 secret (development/testing) |
+| `accrua.rate-limit.requests-per-second` | 2000 | Per-tenant ingestion requests per second |
+| `accrua.decay.cron` | every 15 min | Decay and expiry job |
+| `accrua.billing.invoice-generation-cron` | 1st of month 00:30 UTC | Bill the previous month |
+| `accrua.billing.payment-terms` | 30d | Due date offset when issuing |
+| `accrua.anomaly.*` | z ≥ 3, ratio ≥ 5, 7 days history | Detector sensitivity |
+| `accrua.ingestion.max-event-age` | 7d | Oldest accepted `occurred_at` |
+
+## Observability
+
+Prometheus metrics at `/actuator/prometheus` (alert rules in [`monitoring/alerts.yml`](monitoring/alerts.yml),
+dashboard in [`monitoring/grafana`](monitoring/grafana)):
+
+`accrua_events_ingested_total{status,reason}` · `accrua_events_ingest_latency_seconds` ·
+`accrua_events_units_total{meter}` · `accrua_outbox_pending` · `accrua_outbox_published_total` ·
+`accrua_outbox_failures_total` · `accrua_breakage_units_total{kind}` ·
+`accrua_anomalies_detected_total{type,severity}` · `accrua_invoices_generated_total` ·
+`accrua_ratelimit_throttled_total` · plus standard JVM, HTTP, R2DBC pool and Kafka client metrics.
+
+Probes: `/actuator/health/liveness`, `/actuator/health/readiness`. Logs are JSON in the `prod` profile.
+
+## Project layout
+
+```
+src/main/kotlin/com/accrua
+├── allocation/   allocation aggregate, lifecycle, ledger statement & reconciliation
+├── anomaly/      statistical detector, Kafka consumer, anomaly store
+├── billing/      invoice aggregate, generation, lifecycle, schedulers
+├── common/       errors → problem details, tenant resolution, SQL/JSON helpers
+├── config/       security, Kafka, web, OpenAPI, typed properties, dev tokens
+├── decay/        decay & expiry job, operations endpoints
+├── ledger/       append-only ledger repository and writer
+├── meter/        meters, pricing models, quotes
+├── metering/     ingestion pipeline, idempotency cache, rate limiter, usage queries
+├── outbox/       transactional outbox and Kafka relay
+├── rules/        rules engine and rule management
+└── views/        provider / sponsor / end-user read models
+src/main/resources/db/migration   Flyway schema (constraints, trigger, indexes)
 ```
 
-### Integration Tests
+## Tech stack
 
-Uses Testcontainers for real database/Kafka:
-
-```kotlin
-@SpringBootTest
-@Testcontainers
-class MeteringServiceIntegrationTest {
-    @Container
-    val postgres = PostgreSQLContainer<Nothing>("postgres:16-alpine")
-
-    @Container
-    val kafka = KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.0"))
-
-    @Test
-    fun `should ingest event and update balance`() = runTest {
-        // Test implementation
-    }
-}
-```
-
-### Load Testing
-
-```bash
-# K6 load test
-k6 run scripts/load-test.js
-
-# Target: 10,000 events/sec sustained
-```
-
----
-
-## Deployment
-
-### Docker
-
-```bash
-# Build image
-docker build -t accrua/metering:1.0.0 .
-
-# Run container
-docker run -p 8080:8080 \
-  -e SPRING_PROFILES_ACTIVE=production \
-  -e R2DBC_URL=r2dbc:postgresql://db:5432/accrua \
-  accrua/metering:1.0.0
-```
-
-### Kubernetes
-
-```bash
-# Apply manifests
-kubectl apply -f k8s/
-
-# Scale deployment
-kubectl scale deployment accrua-metering --replicas=10
-
-# Check status
-kubectl get pods -l app=accrua
-```
-
-### Helm Chart
-
-```bash
-helm install accrua ./helm/accrua \
-  --set replicaCount=3 \
-  --set image.tag=1.0.0 \
-  --set postgresql.enabled=true
-```
-
----
-
-## Monitoring
-
-### Metrics (Prometheus)
-
-Available at `/actuator/prometheus`
-
-Key metrics:
-- `accrua_events_processed_total` - Total events processed
-- `accrua_events_processing_duration` - Event processing latency
-- `accrua_allocations_active` - Active allocations gauge
-- `accrua_balance_updates_total` - Balance updates counter
-
-### Dashboards (Grafana)
-
-Import dashboards from `grafana/dashboards/`:
-- Overview dashboard
-- Event processing metrics
-- Business metrics (revenue, utilization)
-
-### Tracing (Jaeger)
-
-Access at `http://localhost:16686`
-
-Distributed traces show:
-- Event ingestion → validation → Kafka → balance update
-- End-to-end latency breakdown
-- Service dependencies
-
-### Logging
-
-Structured JSON logs to stdout:
-
-```json
-{
-  "timestamp": "2026-10-12T10:30:45.123Z",
-  "level": "INFO",
-  "logger": "com.accrua.service.MeteringService",
-  "message": "Processing usage event",
-  "event_id": "e1f2g3h4-...",
-  "tenant_id": "tenant-123",
-  "trace_id": "abc123...",
-  "span_id": "def456..."
-}
-```
-
-### Alerts
-
-Configured in `prometheus/alerts.yml`:
-- High error rate (>1%)
-- High latency (P99 >500ms)
-- Database connection pool exhaustion
-- Kafka consumer lag
-
----
-
-## Performance Benchmarks
-
-| Metric | Target | Actual (Single Instance) |
-|--------|--------|--------------------------|
-| Event throughput | 10K/sec | 12K/sec |
-| Event-to-balance latency (P99) | <100ms | 87ms |
-| Balance query (P99) | <10ms | 6ms |
-| Availability | 99.9% | 99.95% |
-| Data durability | 99.999999% | ✓ (Kafka + PG) |
-
----
-
-## Contributing
-
-Contributions welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md)
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Add tests
-5. Submit a pull request
-
----
+Kotlin 2.2 · Java 21 · Spring Boot 3.5 (WebFlux, Security OAuth2 Resource Server, Data R2DBC, Kafka,
+Actuator) · Kotlin coroutines · PostgreSQL 16 + Flyway · Redis · Apache Kafka (KRaft) ·
+Micrometer/Prometheus/Grafana · springdoc-openapi · JUnit 5, Kotest assertions, MockK,
+Testcontainers, Awaitility, JaCoCo · Docker, GitHub Actions, Dependabot.
 
 ## License
 
-This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.
-
----
-
-## Acknowledgments
-
-- Inspired by **Stripe Billing**, **Metronome**, and **Orb**
-- Built with ❤️ using Kotlin and Spring Boot
-- Special thanks to the open-source community
-
----
-
-## Contact
-
-**Project Maintainer**: [Your Name]
-**Email**: your.email@example.com
-**GitHub**: [@yourusername](https://github.com/yourusername)
-
-For questions or support, please [open an issue](https://github.com/yourusername/accrua/issues).
-
----
-
-Made with Kotlin • Spring Boot • Reactive Programming
+[Apache 2.0](LICENSE)

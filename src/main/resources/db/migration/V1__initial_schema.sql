@@ -1,224 +1,229 @@
--- Accrua Database Schema
--- Version: 1.0.0
--- Description: Initial schema for usage-based billing and metering infrastructure
+-- =============================================================================
+-- Accrua schema v1
+--
+-- Design notes
+--  * Every table is tenant scoped (tenant_id) and every query filters on it.
+--  * Monetary/unit amounts are NUMERIC(20,4): exact decimal arithmetic, never floats.
+--  * Balance invariants are enforced by CHECK constraints, not only by code.
+--  * ledger_entries is append-only: a trigger rejects UPDATE and DELETE.
+--  * outbox_events implements the transactional outbox pattern so that a state
+--    change and the event announcing it commit (or roll back) atomically.
+-- =============================================================================
 
--- ============================================================================
--- METERS TABLE
--- ============================================================================
+-- -----------------------------------------------------------------------------
+-- Meters: what is measured and how it is priced
+-- -----------------------------------------------------------------------------
 CREATE TABLE meters (
-    id UUID PRIMARY KEY,
-    tenant_id VARCHAR(255) NOT NULL,
-    name VARCHAR(255) NOT NULL,
-    description TEXT,
-    unit VARCHAR(50) NOT NULL,
-    aggregation_type VARCHAR(50) NOT NULL,
-    pricing_model JSONB NOT NULL,
-    metadata JSONB DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    active BOOLEAN NOT NULL DEFAULT true,
-
-    CONSTRAINT meters_unique_name_per_tenant UNIQUE(tenant_id, name)
+    id           UUID PRIMARY KEY,
+    tenant_id    VARCHAR(64)  NOT NULL,
+    code         VARCHAR(100) NOT NULL,
+    name         VARCHAR(255) NOT NULL,
+    description  TEXT,
+    unit         VARCHAR(50)  NOT NULL,
+    aggregation  VARCHAR(20)  NOT NULL,
+    pricing      JSONB        NOT NULL,
+    currency     CHAR(3)      NOT NULL,
+    active       BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at   TIMESTAMPTZ  NOT NULL,
+    updated_at   TIMESTAMPTZ  NOT NULL,
+    CONSTRAINT meters_code_unique UNIQUE (tenant_id, code),
+    CONSTRAINT meters_aggregation_valid CHECK (aggregation IN ('SUM', 'COUNT', 'MAX', 'AVERAGE', 'LATEST'))
 );
 
-CREATE INDEX idx_meters_tenant ON meters(tenant_id);
-CREATE INDEX idx_meters_active ON meters(active);
-
--- ============================================================================
--- ALLOCATIONS TABLE
--- ============================================================================
+-- -----------------------------------------------------------------------------
+-- Allocations: a balance of units a provider grants to a sponsor
+-- remaining = total_amount - used_amount - forfeited_amount
+-- -----------------------------------------------------------------------------
 CREATE TABLE allocations (
-    id UUID PRIMARY KEY,
-    tenant_id VARCHAR(255) NOT NULL,
-    sponsor_id VARCHAR(255) NOT NULL,
-    provider_id VARCHAR(255) NOT NULL,
-    meter_id UUID NOT NULL REFERENCES meters(id),
-    total_amount NUMERIC(20, 4) NOT NULL,
-    used_amount NUMERIC(20, 4) NOT NULL DEFAULT 0,
-    status VARCHAR(50) NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    expires_at TIMESTAMPTZ,
-    last_activity_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    decay_policy VARCHAR(255),
-    metadata JSONB DEFAULT '{}'::jsonb,
-    version BIGINT NOT NULL DEFAULT 0,
-
-    CONSTRAINT allocations_positive_amounts CHECK (total_amount >= 0 AND used_amount >= 0),
-    CONSTRAINT allocations_usage_within_total CHECK (used_amount <= total_amount)
+    id                UUID PRIMARY KEY,
+    tenant_id         VARCHAR(64)    NOT NULL,
+    sponsor_id        VARCHAR(255)   NOT NULL,
+    provider_id       VARCHAR(255)   NOT NULL,
+    meter_id          UUID           NOT NULL REFERENCES meters (id),
+    total_amount      NUMERIC(20, 4) NOT NULL,
+    used_amount       NUMERIC(20, 4) NOT NULL DEFAULT 0,
+    forfeited_amount  NUMERIC(20, 4) NOT NULL DEFAULT 0,
+    status            VARCHAR(20)    NOT NULL,
+    decay_type        VARCHAR(20)    NOT NULL DEFAULT 'NONE',
+    decay_rate        NUMERIC(10, 6) NOT NULL DEFAULT 0,
+    last_decayed_at   TIMESTAMPTZ    NOT NULL,
+    expires_at        TIMESTAMPTZ,
+    metadata          JSONB          NOT NULL DEFAULT '{}'::jsonb,
+    created_at        TIMESTAMPTZ    NOT NULL,
+    updated_at        TIMESTAMPTZ    NOT NULL,
+    version           BIGINT         NOT NULL DEFAULT 0,
+    CONSTRAINT allocations_amounts_non_negative CHECK (total_amount >= 0 AND used_amount >= 0 AND forfeited_amount >= 0),
+    CONSTRAINT allocations_no_overdraft CHECK (used_amount + forfeited_amount <= total_amount),
+    CONSTRAINT allocations_status_valid CHECK (status IN ('ACTIVE', 'DEPLETED', 'EXPIRED', 'SUSPENDED', 'CANCELLED')),
+    CONSTRAINT allocations_decay_valid CHECK (decay_type IN ('NONE', 'LINEAR', 'EXPONENTIAL') AND decay_rate >= 0 AND decay_rate <= 1)
 );
 
-CREATE INDEX idx_allocations_tenant ON allocations(tenant_id);
-CREATE INDEX idx_allocations_sponsor ON allocations(sponsor_id);
-CREATE INDEX idx_allocations_provider ON allocations(provider_id);
-CREATE INDEX idx_allocations_status ON allocations(status);
-CREATE INDEX idx_allocations_expires ON allocations(expires_at) WHERE expires_at IS NOT NULL;
-CREATE INDEX idx_allocations_decay ON allocations(decay_policy) WHERE decay_policy IS NOT NULL;
+CREATE INDEX idx_allocations_tenant_sponsor ON allocations (tenant_id, sponsor_id);
+CREATE INDEX idx_allocations_tenant_provider ON allocations (tenant_id, provider_id);
+CREATE INDEX idx_allocations_decay_due ON allocations (last_decayed_at) WHERE status = 'ACTIVE' AND decay_type <> 'NONE';
+CREATE INDEX idx_allocations_expiry_due ON allocations (expires_at) WHERE status IN ('ACTIVE', 'SUSPENDED', 'DEPLETED') AND expires_at IS NOT NULL;
 
--- ============================================================================
--- USAGE EVENTS TABLE (Partitioned by time)
--- ============================================================================
+-- -----------------------------------------------------------------------------
+-- Usage events: immutable consumption facts. (tenant_id, idempotency_key) is the
+-- source of truth for exactly-once ingestion.
+-- -----------------------------------------------------------------------------
 CREATE TABLE usage_events (
-    id UUID PRIMARY KEY,
-    tenant_id VARCHAR(255) NOT NULL,
-    allocation_id UUID NOT NULL REFERENCES allocations(id),
-    end_user_id VARCHAR(255) NOT NULL,
-    meter_id UUID NOT NULL REFERENCES meters(id),
-    amount NUMERIC(20, 4) NOT NULL,
-    timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    occurred_at TIMESTAMPTZ NOT NULL,
-    event_type VARCHAR(100) NOT NULL,
-    metadata JSONB DEFAULT '{}'::jsonb,
-    idempotency_key VARCHAR(255) NOT NULL UNIQUE,
-    processed_at TIMESTAMPTZ,
+    id               UUID PRIMARY KEY,
+    tenant_id        VARCHAR(64)    NOT NULL,
+    allocation_id    UUID           NOT NULL REFERENCES allocations (id),
+    meter_id         UUID           NOT NULL REFERENCES meters (id),
+    end_user_id      VARCHAR(255)   NOT NULL,
+    event_type       VARCHAR(100)   NOT NULL,
+    amount           NUMERIC(20, 4) NOT NULL,
+    occurred_at      TIMESTAMPTZ    NOT NULL,
+    received_at      TIMESTAMPTZ    NOT NULL,
+    idempotency_key  VARCHAR(255)   NOT NULL,
+    metadata         JSONB          NOT NULL DEFAULT '{}'::jsonb,
+    CONSTRAINT usage_events_idempotency_unique UNIQUE (tenant_id, idempotency_key),
+    CONSTRAINT usage_events_amount_positive CHECK (amount > 0)
+);
 
-    CONSTRAINT usage_events_positive_amount CHECK (amount >= 0)
-) PARTITION BY RANGE (timestamp);
+CREATE INDEX idx_usage_events_allocation_time ON usage_events (allocation_id, occurred_at DESC);
+CREATE INDEX idx_usage_events_end_user_time ON usage_events (tenant_id, end_user_id, occurred_at DESC);
+CREATE INDEX idx_usage_events_meter_time ON usage_events (tenant_id, meter_id, occurred_at);
 
--- Create partitions for current year (2026)
-CREATE TABLE usage_events_2026_10 PARTITION OF usage_events
-    FOR VALUES FROM ('2026-10-01') TO ('2026-11-01');
-CREATE TABLE usage_events_2026_11 PARTITION OF usage_events
-    FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');
-CREATE TABLE usage_events_2026_12 PARTITION OF usage_events
-    FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
-CREATE TABLE usage_events_2027_01 PARTITION OF usage_events
-    FOR VALUES FROM ('2027-01-01') TO ('2027-02-01');
-
--- Indexes on parent table (inherited by partitions)
-CREATE INDEX idx_usage_events_tenant ON usage_events(tenant_id, timestamp DESC);
-CREATE INDEX idx_usage_events_allocation ON usage_events(allocation_id, timestamp DESC);
-CREATE INDEX idx_usage_events_idempotency ON usage_events(idempotency_key);
-CREATE INDEX idx_usage_events_end_user ON usage_events(end_user_id, tenant_id, timestamp DESC);
-CREATE INDEX idx_usage_events_processed ON usage_events(processed_at) WHERE processed_at IS NULL;
-
--- ============================================================================
--- LEDGER ENTRIES TABLE (Immutable audit log)
--- ============================================================================
+-- -----------------------------------------------------------------------------
+-- Ledger: append-only record of every balance movement.
+-- Invariant: SUM(amount) per allocation == allocation remaining balance.
+-- -----------------------------------------------------------------------------
 CREATE TABLE ledger_entries (
-    id UUID PRIMARY KEY,
-    tenant_id VARCHAR(255) NOT NULL,
-    allocation_id UUID NOT NULL REFERENCES allocations(id),
-    event_id UUID NOT NULL,
-    event_type VARCHAR(50) NOT NULL,
-    amount NUMERIC(20, 4) NOT NULL,
-    timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    metadata JSONB DEFAULT '{}'::jsonb,
-    sponsor_id VARCHAR(255),
-    end_user_id VARCHAR(255),
-    provider_id VARCHAR(255)
+    id             UUID PRIMARY KEY,
+    seq            BIGINT GENERATED ALWAYS AS IDENTITY,
+    tenant_id      VARCHAR(64)    NOT NULL,
+    allocation_id  UUID           NOT NULL REFERENCES allocations (id),
+    entry_type     VARCHAR(20)    NOT NULL,
+    amount         NUMERIC(20, 4) NOT NULL,
+    balance_after  NUMERIC(20, 4) NOT NULL,
+    reference_id   UUID,
+    description    VARCHAR(500),
+    sponsor_id     VARCHAR(255)   NOT NULL,
+    provider_id    VARCHAR(255)   NOT NULL,
+    end_user_id    VARCHAR(255),
+    created_at     TIMESTAMPTZ    NOT NULL,
+    CONSTRAINT ledger_entry_type_valid CHECK (entry_type IN ('ALLOCATION', 'USAGE', 'DECAY', 'EXPIRATION', 'CANCELLATION', 'ADJUSTMENT')),
+    CONSTRAINT ledger_balance_non_negative CHECK (balance_after >= 0)
 );
 
-CREATE INDEX idx_ledger_tenant ON ledger_entries(tenant_id, timestamp DESC);
-CREATE INDEX idx_ledger_allocation ON ledger_entries(allocation_id, timestamp DESC);
-CREATE INDEX idx_ledger_sponsor ON ledger_entries(sponsor_id, timestamp DESC) WHERE sponsor_id IS NOT NULL;
-CREATE INDEX idx_ledger_event_type ON ledger_entries(event_type);
+CREATE INDEX idx_ledger_allocation_seq ON ledger_entries (allocation_id, seq);
+CREATE INDEX idx_ledger_tenant_time ON ledger_entries (tenant_id, created_at DESC);
 
--- ============================================================================
--- BALANCE SNAPSHOTS TABLE (Materialized view)
--- ============================================================================
-CREATE TABLE balance_snapshots (
-    id UUID PRIMARY KEY,
-    allocation_id UUID NOT NULL REFERENCES allocations(id),
-    balance NUMERIC(20, 4) NOT NULL,
-    timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    version BIGINT NOT NULL DEFAULT 0,
-
-    CONSTRAINT balance_snapshots_unique_allocation_time UNIQUE(allocation_id, timestamp)
-);
-
-CREATE INDEX idx_balance_snapshots_allocation ON balance_snapshots(allocation_id, timestamp DESC);
-
--- ============================================================================
--- INVOICES TABLE
--- ============================================================================
-CREATE TABLE invoices (
-    id UUID PRIMARY KEY,
-    sponsor_id VARCHAR(255) NOT NULL,
-    billing_date DATE NOT NULL,
-    due_date DATE NOT NULL,
-    total_amount NUMERIC(20, 4) NOT NULL,
-    status VARCHAR(50) NOT NULL,
-    line_items JSONB NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    sent_at TIMESTAMPTZ,
-    paid_at TIMESTAMPTZ,
-    payment_reference VARCHAR(255),
-    metadata JSONB DEFAULT '{}'::jsonb,
-
-    CONSTRAINT invoices_valid_dates CHECK (due_date >= billing_date),
-    CONSTRAINT invoices_positive_amount CHECK (total_amount >= 0)
-);
-
-CREATE INDEX idx_invoices_sponsor ON invoices(sponsor_id, billing_date DESC);
-CREATE INDEX idx_invoices_status ON invoices(status);
-CREATE INDEX idx_invoices_due ON invoices(due_date) WHERE status IN ('PENDING', 'SENT');
-CREATE INDEX idx_invoices_billing_date ON invoices(billing_date DESC);
-
--- ============================================================================
--- FUNCTIONS AND TRIGGERS
--- ============================================================================
-
--- Update updated_at timestamp automatically
-CREATE OR REPLACE FUNCTION update_updated_at_column()
-RETURNS TRIGGER AS $$
+CREATE FUNCTION ledger_entries_append_only() RETURNS TRIGGER AS
+$$
 BEGIN
-    NEW.updated_at = NOW();
-    RETURN NEW;
+    RAISE EXCEPTION 'ledger_entries is append-only (% rejected)', TG_OP;
 END;
-$$ language 'plpgsql';
+$$ LANGUAGE plpgsql;
 
-CREATE TRIGGER update_meters_updated_at BEFORE UPDATE ON meters
-    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+CREATE TRIGGER trg_ledger_entries_append_only
+    BEFORE UPDATE OR DELETE ON ledger_entries
+    FOR EACH ROW EXECUTE FUNCTION ledger_entries_append_only();
 
--- ============================================================================
--- VIEWS FOR ANALYTICS
--- ============================================================================
+-- -----------------------------------------------------------------------------
+-- Usage rules: dynamic consumption policies evaluated on every event
+-- -----------------------------------------------------------------------------
+CREATE TABLE usage_rules (
+    id                   UUID PRIMARY KEY,
+    tenant_id            VARCHAR(64)    NOT NULL,
+    name                 VARCHAR(255)   NOT NULL,
+    rule_type            VARCHAR(50)    NOT NULL,
+    threshold            NUMERIC(20, 4) NOT NULL,
+    action               VARCHAR(20)    NOT NULL,
+    priority             INT            NOT NULL DEFAULT 100,
+    scope_allocation_id  UUID REFERENCES allocations (id),
+    scope_meter_id       UUID REFERENCES meters (id),
+    active               BOOLEAN        NOT NULL DEFAULT TRUE,
+    created_at           TIMESTAMPTZ    NOT NULL,
+    CONSTRAINT usage_rules_action_valid CHECK (action IN ('REJECT', 'FLAG')),
+    CONSTRAINT usage_rules_threshold_positive CHECK (threshold > 0)
+);
 
--- View for active allocations summary
-CREATE VIEW v_active_allocations AS
-SELECT
-    tenant_id,
-    sponsor_id,
-    provider_id,
-    COUNT(*) as allocation_count,
-    SUM(total_amount) as total_allocated,
-    SUM(used_amount) as total_used,
-    SUM(total_amount - used_amount) as total_remaining,
-    AVG((used_amount / NULLIF(total_amount, 0)) * 100) as avg_utilization_pct
-FROM allocations
-WHERE status = 'ACTIVE'
-GROUP BY tenant_id, sponsor_id, provider_id;
+CREATE INDEX idx_usage_rules_tenant_active ON usage_rules (tenant_id, priority) WHERE active;
 
--- View for daily usage summary
-CREATE VIEW v_daily_usage AS
-SELECT
-    DATE(occurred_at) as usage_date,
-    tenant_id,
-    allocation_id,
-    COUNT(*) as event_count,
-    SUM(amount) as total_amount,
-    AVG(amount) as avg_amount
-FROM usage_events
-GROUP BY DATE(occurred_at), tenant_id, allocation_id;
+-- -----------------------------------------------------------------------------
+-- Invoices: settlement of consumption per sponsor, billing period and currency
+-- -----------------------------------------------------------------------------
+CREATE TABLE invoices (
+    id                 UUID PRIMARY KEY,
+    tenant_id          VARCHAR(64)    NOT NULL,
+    number             VARCHAR(64)    NOT NULL,
+    sponsor_id         VARCHAR(255)   NOT NULL,
+    currency           CHAR(3)        NOT NULL,
+    period_start       TIMESTAMPTZ    NOT NULL,
+    period_end         TIMESTAMPTZ    NOT NULL,
+    total_amount       NUMERIC(20, 2) NOT NULL,
+    status             VARCHAR(20)    NOT NULL,
+    issued_at          TIMESTAMPTZ,
+    due_at             TIMESTAMPTZ,
+    paid_at            TIMESTAMPTZ,
+    payment_reference  VARCHAR(255),
+    created_at         TIMESTAMPTZ    NOT NULL,
+    updated_at         TIMESTAMPTZ    NOT NULL,
+    CONSTRAINT invoices_number_unique UNIQUE (tenant_id, number),
+    CONSTRAINT invoices_period_unique UNIQUE (tenant_id, sponsor_id, currency, period_start, period_end),
+    CONSTRAINT invoices_period_valid CHECK (period_end > period_start),
+    CONSTRAINT invoices_total_non_negative CHECK (total_amount >= 0),
+    CONSTRAINT invoices_status_valid CHECK (status IN ('DRAFT', 'ISSUED', 'PAID', 'OVERDUE', 'VOID'))
+);
 
--- ============================================================================
--- COMMENTS (Documentation)
--- ============================================================================
+CREATE INDEX idx_invoices_tenant_sponsor ON invoices (tenant_id, sponsor_id, period_start DESC);
+CREATE INDEX idx_invoices_overdue_due ON invoices (due_at) WHERE status = 'ISSUED';
 
-COMMENT ON TABLE meters IS 'Defines what is being measured and how it is priced';
-COMMENT ON TABLE allocations IS 'Resource pools allocated to sponsors';
-COMMENT ON TABLE usage_events IS 'Immutable consumption events (event sourced)';
-COMMENT ON TABLE ledger_entries IS 'Immutable financial audit log';
-COMMENT ON TABLE balance_snapshots IS 'Materialized view for fast balance queries';
-COMMENT ON TABLE invoices IS 'Settlement documents for billing';
+CREATE TABLE invoice_line_items (
+    id           UUID PRIMARY KEY,
+    invoice_id   UUID           NOT NULL REFERENCES invoices (id) ON DELETE CASCADE,
+    meter_id     UUID           NOT NULL REFERENCES meters (id),
+    meter_code   VARCHAR(100)   NOT NULL,
+    description  VARCHAR(500)   NOT NULL,
+    quantity     NUMERIC(20, 4) NOT NULL,
+    amount       NUMERIC(20, 2) NOT NULL,
+    breakdown    JSONB          NOT NULL DEFAULT '[]'::jsonb,
+    position     INT            NOT NULL
+);
 
-COMMENT ON COLUMN allocations.total_amount IS 'Total amount allocated (immutable after creation)';
-COMMENT ON COLUMN allocations.used_amount IS 'Amount consumed so far';
-COMMENT ON COLUMN allocations.decay_policy IS 'Time-based decay policy name (e.g., linear_1pct_daily)';
-COMMENT ON COLUMN allocations.version IS 'Optimistic locking version';
+CREATE INDEX idx_invoice_line_items_invoice ON invoice_line_items (invoice_id, position);
 
-COMMENT ON COLUMN usage_events.timestamp IS 'When event was received/processed';
-COMMENT ON COLUMN usage_events.occurred_at IS 'When consumption actually occurred';
-COMMENT ON COLUMN usage_events.idempotency_key IS 'Deduplication key (client-provided or auto-generated)';
+-- -----------------------------------------------------------------------------
+-- Anomalies: statistically unusual consumption, deduplicated per day
+-- -----------------------------------------------------------------------------
+CREATE TABLE anomalies (
+    id              UUID PRIMARY KEY,
+    tenant_id       VARCHAR(64)    NOT NULL,
+    allocation_id   UUID           NOT NULL REFERENCES allocations (id),
+    end_user_id     VARCHAR(255)   NOT NULL,
+    anomaly_type    VARCHAR(50)    NOT NULL,
+    severity        VARCHAR(20)    NOT NULL,
+    observed_value  NUMERIC(20, 4) NOT NULL,
+    baseline_value  NUMERIC(20, 4) NOT NULL,
+    score           NUMERIC(12, 4) NOT NULL,
+    detected_on     DATE           NOT NULL,
+    event_id        UUID           NOT NULL,
+    created_at      TIMESTAMPTZ    NOT NULL,
+    CONSTRAINT anomalies_dedup UNIQUE (tenant_id, allocation_id, end_user_id, anomaly_type, detected_on)
+);
 
-COMMENT ON COLUMN ledger_entries.amount IS 'Amount (positive for credits, negative for debits)';
+CREATE INDEX idx_anomalies_tenant_time ON anomalies (tenant_id, created_at DESC);
+
+-- -----------------------------------------------------------------------------
+-- Transactional outbox: domain events awaiting publication to Kafka
+-- -----------------------------------------------------------------------------
+CREATE TABLE outbox_events (
+    id              UUID PRIMARY KEY,
+    tenant_id       VARCHAR(64)  NOT NULL,
+    aggregate_type  VARCHAR(50)  NOT NULL,
+    aggregate_id    UUID         NOT NULL,
+    event_type      VARCHAR(100) NOT NULL,
+    topic           VARCHAR(255) NOT NULL,
+    message_key     VARCHAR(255) NOT NULL,
+    payload         JSONB        NOT NULL,
+    created_at      TIMESTAMPTZ  NOT NULL,
+    published_at    TIMESTAMPTZ,
+    attempts        INT          NOT NULL DEFAULT 0,
+    last_error      TEXT
+);
+
+CREATE INDEX idx_outbox_pending ON outbox_events (created_at) WHERE published_at IS NULL;

@@ -15,7 +15,7 @@ RUN mvn -B -ntp -q package -DskipTests \
 # ---------------------------------------------------------------------------
 # Runtime stage: JRE only, non-root, layered for fast rebuilds and pulls
 # ---------------------------------------------------------------------------
-FROM eclipse-temurin:21-jre-alpine
+FROM eclipse-temurin:25-jre-alpine
 WORKDIR /app
 
 RUN addgroup -S accrua && adduser -S accrua -G accrua

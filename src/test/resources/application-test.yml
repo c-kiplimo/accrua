@@ -1,0 +1,19 @@
+accrua:
+  security:
+    jwt-hmac-secret: integration-test-secret-0123456789abcdefghijklmnop
+  decay:
+    enabled: false
+  billing:
+    invoice-generation-enabled: false
+  outbox:
+    publish-interval: 100ms
+  ingestion:
+    max-event-age: 30d
+  rate-limit:
+    requests-per-second: 0
+
+logging:
+  level:
+    root: WARN
+    com.accrua: INFO
+    org.testcontainers: INFO

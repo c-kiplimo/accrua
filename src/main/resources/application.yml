@@ -1,256 +1,196 @@
 spring:
   application:
-    name: accrua-metering
+    name: accrua
+  main:
+    banner-mode: off
+  task:
+    scheduling:
+      pool:
+        size: 4
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
 
-  profiles:
-    active: ${SPRING_PROFILES_ACTIVE:dev}
-
-  # R2DBC Configuration
   r2dbc:
     url: ${R2DBC_URL:r2dbc:postgresql://localhost:5432/accrua}
     username: ${DB_USERNAME:accrua}
-    password: ${DB_PASSWORD:secret}
+    password: ${DB_PASSWORD:accrua}
     pool:
-      initial-size: 10
-      max-size: 50
+      initial-size: 5
+      max-size: 30
       max-idle-time: 30m
-      max-acquire-time: 3s
+      max-acquire-time: 5s
       validation-query: SELECT 1
 
-  # Flyway Configuration (JDBC for migrations)
   flyway:
-    enabled: true
     url: ${JDBC_URL:jdbc:postgresql://localhost:5432/accrua}
     user: ${DB_USERNAME:accrua}
-    password: ${DB_PASSWORD:secret}
-    baseline-on-migrate: true
+    password: ${DB_PASSWORD:accrua}
     locations: classpath:db/migration
 
-  # Kafka Configuration
-  kafka:
-    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
-    producer:
-      key-serializer: org.apache.kafka.common.serialization.StringSerializer
-      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
-      acks: all
-      retries: 2147483647 # Max value for exactly-once
-      properties:
-        enable.idempotence: true
-        max.in.flight.requests.per.connection: 5
-        compression.type: snappy
-    consumer:
-      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
-      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
-      group-id: accrua-metering
-      auto-offset-reset: earliest
-      enable-auto-commit: false
-      properties:
-        isolation.level: read_committed
-        spring.json.trusted.packages: com.accrua.*
-    topics:
-      usage-events: usage-events
-      decay-events: decay-events
-      settlement-events: settlement-events
-      anomaly-events: anomaly-events
-      balance-snapshots: balance-snapshots
-
-  # Redis Configuration
   data:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD:}
-      database: 0
-      timeout: 3s
-      lettuce:
-        pool:
-          max-active: 50
-          max-idle: 10
-          min-idle: 5
-          max-wait: 3s
+      timeout: 500ms
 
-  # Security Configuration
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+        delivery.timeout.ms: 15000
+        request.timeout.ms: 5000
+        max.block.ms: 5000
+    consumer:
+      group-id: accrua
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      properties:
+        isolation.level: read_committed
+    listener:
+      auto-startup: ${accrua.kafka.enabled}
+
+  jackson:
+    property-naming-strategy: SNAKE_CASE
+    default-property-inclusion: non_null
+    serialization:
+      write-dates-as-timestamps: false
+    deserialization:
+      fail-on-unknown-properties: false
+
   security:
     oauth2:
       resourceserver:
         jwt:
-          issuer-uri: ${JWT_ISSUER_URI:http://localhost:8081/realms/accrua}
-          jwk-set-uri: ${JWT_JWK_SET_URI:http://localhost:8081/realms/accrua/protocol/openid-connect/certs}
+          # Production: point at your identity provider (Keycloak, Auth0, Okta, Cognito...)
+          issuer-uri: ${JWT_ISSUER_URI:}
+          jwk-set-uri: ${JWT_JWK_SET_URI:}
 
-# Server Configuration
 server:
   port: ${SERVER_PORT:8080}
   shutdown: graceful
-  compression:
-    enabled: true
-    mime-types: application/json,application/xml,text/html,text/xml,text/plain
-  http2:
-    enabled: true
+  error:
+    include-message: always
 
-# Management & Actuator
 management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics,prometheus
+        include: health,info,prometheus,metrics
   endpoint:
     health:
-      show-details: when-authorized
       probes:
         enabled: true
+      show-details: never
+  health:
+    redis:
+      # Redis is an optimisation (idempotency fast path, rate limiting) and fails open,
+      # so it must not take the service out of rotation.
+      enabled: false
   metrics:
-    export:
-      prometheus:
-        enabled: true
+    tags:
+      application: ${spring.application.name}
     distribution:
       percentiles-histogram:
         http.server.requests: true
-      percentiles:
-        http.server.requests: 0.5,0.95,0.99
-  tracing:
-    sampling:
-      probability: 1.0
-  health:
-    livenessstate:
-      enabled: true
-    readinessstate:
+        accrua.events.ingest.latency: true
+  info:
+    build:
       enabled: true
 
-# Logging Configuration
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+  default-produces-media-type: application/json
+
 logging:
   level:
     root: INFO
-    com.accrua: DEBUG
-    org.springframework.r2dbc: DEBUG
-    org.springframework.kafka: INFO
-    io.r2dbc.postgresql.QUERY: DEBUG
-  pattern:
-    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"
-
-# Accrua Custom Configuration
-accrua:
-  # Idempotency Configuration
-  idempotency:
-    enabled: true
-    ttl: 7d # Keep idempotency keys for 7 days
-    bloom-filter:
-      expected-insertions: 10000000
-      false-positive-probability: 0.01
-
-  # Time Decay Configuration
-  decay:
-    scheduler:
-      enabled: true
-      cron: "0 0 * * * *" # Every hour
-    policies:
-      linear:
-        rate: 0.01 # 1% per day
-      expiration:
-        default-duration: 30d
-
-  # Rules Engine Configuration
-  rules:
-    evaluation:
-      parallel: true
-      max-concurrent: 10
-    cache:
-      enabled: true
-      ttl: 5m
-
-  # Billing Configuration
-  billing:
-    invoice:
-      generation:
-        enabled: true
-        cron: "0 0 1 * * *" # Daily at 1 AM
-      default-due-days: 30
-    pricing:
-      cache-ttl: 15m
-
-  # Anomaly Detection Configuration
-  anomaly:
-    detection:
-      enabled: true
-      min-history-size: 30
-      z-score-threshold: 3.0
-      spike-ratio: 5.0
-    alerts:
-      channels:
-        - email
-        - webhook
-
-  # Performance Configuration
-  performance:
-    batch-size: 100
-    concurrent-requests: 1000
-    backpressure:
-      buffer-size: 1000
-      strategy: DROP_OLDEST
-
-  # Multi-tenancy Configuration
-  multi-tenancy:
-    enabled: true
-    header-name: X-Tenant-ID
-    required: true
-
----
-# Development Profile
-spring:
-  config:
-    activate:
-      on-profile: dev
-
-logging:
-  level:
-    com.accrua: DEBUG
-    org.springframework.r2dbc: TRACE
-
-accrua:
-  decay:
-    scheduler:
-      enabled: false # Disable in dev for testing
-  billing:
-    invoice:
-      generation:
-        enabled: false # Disable in dev
-
----
-# Test Profile
-spring:
-  config:
-    activate:
-      on-profile: test
-
-  r2dbc:
-    url: r2dbc:h2:mem:///testdb?options=DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
-
-  flyway:
-    enabled: false
-
-  kafka:
-    bootstrap-servers: ${spring.embedded.kafka.brokers}
-
-logging:
-  level:
-    root: WARN
-    com.accrua: DEBUG
-
----
-# Production Profile
-spring:
-  config:
-    activate:
-      on-profile: production
-
-logging:
-  level:
-    root: WARN
     com.accrua: INFO
-    org.springframework.r2dbc: WARN
+    org.apache.kafka: WARN
 
 accrua:
+  security:
+    # Space-separated scopes in the JWT "scope" claim drive authorization:
+    #   events:write  ingest usage events
+    #   usage:read    read balances, ledgers, invoices and views
+    #   admin         manage meters, allocations, rules, invoices and operations
+    tenant-claim: tenant_id
+    # HS256 shared secret (min 32 bytes). Leave empty to validate tokens via issuer-uri / jwk-set-uri.
+    jwt-hmac-secret: ${ACCRUA_JWT_SECRET:}
+    # Exposes POST /dev/token that mints signed tokens. NEVER enable in production.
+    dev-token-endpoint-enabled: false
+  kafka:
+    enabled: ${ACCRUA_KAFKA_ENABLED:true}
+    topics:
+      usage-events: accrua.usage.recorded
+      allocation-events: accrua.allocation.changed
+      invoice-events: accrua.invoice.changed
+      anomaly-events: accrua.anomaly.detected
+  outbox:
+    publish-interval: 500ms
+    batch-size: 200
+  ingestion:
+    max-event-age: 7d
+    max-future-skew: 5m
+    max-batch-size: 1000
   idempotency:
-    bloom-filter:
-      expected-insertions: 100000000
-  performance:
-    concurrent-requests: 10000
+    cache-enabled: true
+    cache-ttl: 24h
+  rate-limit:
+    enabled: true
+    # Ingestion requests (single or batch) per tenant per second, across all instances (0 = unlimited)
+    requests-per-second: 2000
+  decay:
+    enabled: true
+    cron: "0 */15 * * * *"
+    batch-size: 500
+  billing:
+    invoice-generation-enabled: true
+    # 00:30 UTC on the first day of each month: bill the previous calendar month
+    invoice-generation-cron: "0 30 0 1 * *"
+    overdue-cron: "0 0 * * * *"
+    payment-terms: 30d
+  anomaly:
+    lookback-days: 30
+    min-history-days: 7
+    z-score-threshold: 3.0
+    spike-ratio: 5.0
+    min-events-for-spike: 10
+
+---
+spring:
+  config:
+    activate:
+      on-profile: local
+
+logging:
+  level:
+    com.accrua: DEBUG
+
+accrua:
+  security:
+    jwt-hmac-secret: ${ACCRUA_JWT_SECRET:local-development-secret-change-me-0123456789}
+    dev-token-endpoint-enabled: true
+
+---
+spring:
+  config:
+    activate:
+      on-profile: prod
+
+management:
+  endpoint:
+    health:
+      show-details: never
+
+accrua:
+  security:
+    dev-token-endpoint-enabled: false

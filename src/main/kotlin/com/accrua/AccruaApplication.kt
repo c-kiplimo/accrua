@@ -3,29 +3,18 @@ package com.accrua
 import org.springframework.boot.autoconfigure.SpringBootApplication
 import org.springframework.boot.context.properties.ConfigurationPropertiesScan
 import org.springframework.boot.runApplication
-import org.springframework.data.r2dbc.repository.config.EnableR2dbcRepositories
-import org.springframework.kafka.annotation.EnableKafka
-import org.springframework.scheduling.annotation.EnableAsync
 import org.springframework.scheduling.annotation.EnableScheduling
 
 /**
- * Main application class for Accrua - Usage-Based Billing & Metering Infrastructure
+ * Accrua: event-driven usage metering, entitlement and billing engine.
  *
- * This application demonstrates senior-level backend engineering practices:
- * - Event-driven architecture with Kafka
- * - Reactive programming with Spring WebFlux and R2DBC
- * - Domain-Driven Design with clear bounded contexts
- * - CQRS pattern for read/write separation
- * - Time-aware operations (decay, expiration)
- * - Multi-tenancy with row-level security
- * - Comprehensive observability (metrics, tracing, logging)
+ * Bounded contexts live in their own packages (meter, allocation, ledger, metering,
+ * rules, decay, billing, anomaly, outbox, views) and only talk to each other through
+ * services or through domain events relayed by the transactional outbox.
  */
 @SpringBootApplication
-@EnableR2dbcRepositories
-@EnableKafka
-@EnableAsync
 @EnableScheduling
-@ConfigurationPropertiesScan("com.accrua.config")
+@ConfigurationPropertiesScan
 class AccruaApplication
 
 fun main(args: Array<String>) {
